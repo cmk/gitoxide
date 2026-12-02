@@ -116,6 +116,7 @@ pub struct Transaction<'s, 'p> {
     packed_transaction: Option<crate::store_impl::packed::Transaction>,
     updates: Option<Vec<transaction::Edit>>,
     loose_ref_guards: Vec<gix_lock::Marker>,
+    deferred_packed_check: Option<(std::collections::BTreeSet<crate::FullName>, gix_lock::acquire::Fail)>,
     packed_refs: transaction::PackedRefs<'p>,
 }
 

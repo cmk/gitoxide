@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt::Formatter, io::Write};
 
 use crate::{
-    Namespace, Target, file,
+    FullName, Namespace, Target,
     store_impl::{packed, packed::Edit},
     transaction::{Change, RefEdit},
 };
@@ -11,7 +11,7 @@ pub(crate) const HEADER_LINE: &[u8] = b"# pack-refs with: peeled fully-peeled so
 /// Access and instantiation
 impl packed::Transaction {
     pub(crate) fn new_from_pack_and_lock(
-        buffer: Option<file::packed::SharedBufferSnapshot>,
+        buffer: Option<packed::Buffer>,
         lock: gix_lock::File,
         precompose_unicode: bool,
         namespace: Option<Namespace>,
@@ -40,7 +40,7 @@ impl std::fmt::Debug for packed::Transaction {
 impl packed::Transaction {
     /// Returns our packed buffer
     pub fn buffer(&self) -> Option<&packed::Buffer> {
-        self.buffer.as_ref().map(|b| &***b)
+        self.buffer.as_ref()
     }
 }
 
@@ -59,34 +59,12 @@ impl packed::Transaction {
         let mut edits: Vec<Edit> = edits
             .into_iter()
             .map(|mut edit| {
-                use gix_object::bstr::ByteSlice;
-                if self.precompose_unicode {
-                    let precomposed = edit
-                        .name
-                        .0
-                        .to_str()
-                        .ok()
-                        .map(|name| gix_utils::str::precompose(name.into()));
-                    match precomposed {
-                        None | Some(Cow::Borrowed(_)) => edit,
-                        Some(Cow::Owned(precomposed)) => {
-                            edit.name.0 = precomposed.into();
-                            edit
-                        }
-                    }
-                } else {
-                    edit
-                }
-            })
-            .map(|mut edit| {
-                if let Some(namespace) = &self.namespace {
-                    edit.name = namespace.clone().into_namespaced_name(edit.name.as_ref());
-                }
+                edit.name = storage_name(edit.name, self.precompose_unicode, self.namespace.as_ref());
                 edit
             })
             .filter(|edit| {
                 if let Change::Delete { .. } = edit.change {
-                    buffer.as_ref().is_none_or(|b| b.find(edit.name.as_ref()).is_ok())
+                    buffer.as_ref().is_some_and(|b| b.find(edit.name.as_ref()).is_ok())
                 } else {
                     true
                 }
@@ -258,22 +236,19 @@ fn write_edit(out: &mut dyn std::io::Write, edit: &Edit, lines_written: &mut i32
     Ok(())
 }
 
-/// Convert this buffer to be used as the basis for a transaction.
-pub(crate) fn buffer_into_transaction(
-    buffer: file::packed::SharedBufferSnapshot,
-    lock_mode: gix_lock::acquire::Fail,
-    precompose_unicode: bool,
-    namespace: Option<Namespace>,
-) -> Result<packed::Transaction, gix_lock::acquire::Error> {
-    let lock = gix_lock::File::acquire_to_update_resource(&buffer.path, lock_mode, None)?;
-    Ok(packed::Transaction {
-        buffer: Some(buffer),
-        lock: Some(lock),
-        closed_lock: None,
-        edits: None,
-        precompose_unicode,
-        namespace,
-    })
+pub(crate) fn storage_name(mut name: FullName, precompose_unicode: bool, namespace: Option<&Namespace>) -> FullName {
+    use gix_object::bstr::ByteSlice;
+    if precompose_unicode {
+        if let Ok(text) = name.as_bstr().to_str() {
+            if let Cow::Owned(composed) = gix_utils::str::precompose(text.into()) {
+                name.0 = composed.into();
+            }
+        }
+    }
+    match namespace {
+        Some(ns) => ns.clone().into_namespaced_name(name.as_ref()),
+        None => name,
+    }
 }
 
 ///

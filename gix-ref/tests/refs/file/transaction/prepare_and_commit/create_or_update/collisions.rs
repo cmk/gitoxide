@@ -66,6 +66,192 @@ fn non_conflicting_creation_without_packed_refs_work() -> crate::Result {
 }
 
 #[test]
+fn packed_ancestors_and_descendants_prevent_creation_even_without_reflogs() -> crate::Result {
+    for (packed, requested) in [
+        ("refs/heads/release", "refs/heads/release/v1/rc"),
+        ("refs/heads/release/v1/rc", "refs/heads/release"),
+    ] {
+        let (_dir, mut store) = empty_store()?;
+        store.write_reflog = gix_ref::store::WriteReflog::Disable;
+        let contents = format!("{} {packed}\n", crate::fixture_hash_kind().null());
+        std::fs::write(store.packed_refs_path(), &contents)?;
+        for expected in [PreviousValue::Any, PreviousValue::MustNotExist] {
+            let mut edit = create_at(requested);
+            if let Change::Update {
+                expected: constraint, ..
+            } = &mut edit.change
+            {
+                *constraint = expected;
+            }
+            let err = store
+                .transaction()
+                .prepare([edit], Fail::Immediately, Fail::Immediately)
+                .expect_err("packed names occupy the same hierarchy as loose names");
+            assert!(
+                err.to_string().contains(packed),
+                "the conflicting packed name is reported: {err}"
+            );
+            assert!(store.try_find_loose(requested)?.is_none());
+            assert_eq!(std::fs::read_to_string(store.packed_refs_path())?, contents);
+        }
+        store
+            .transaction()
+            .prepare(
+                [create_at("refs/heads/release-candidate")],
+                Fail::Immediately,
+                Fail::Immediately,
+            )?
+            .commit(None)?;
+        assert!(
+            store.try_find_loose("refs/heads/release-candidate")?.is_some(),
+            "similar sibling names are independent"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cached_pack_with_the_same_timestamp_cannot_hide_a_new_conflict() -> crate::Result {
+    let (_dir, store) = empty_store()?;
+    let path = store.packed_refs_path();
+    let oid = crate::fixture_hash_kind().null();
+    std::fs::write(&path, format!("{oid} refs/heads/start\n"))?;
+    let timestamp = std::fs::metadata(&path)?.modified()?;
+    let snapshot = store.cached_packed_buffer()?.expect("the first pack exists");
+    let replacement = store.git_dir().join("replacement");
+    std::fs::write(&replacement, format!("{oid} refs/heads/release/v1\n"))?;
+    std::fs::File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(timestamp)?;
+    std::fs::rename(replacement, &path)?;
+    assert!(snapshot.try_find("refs/heads/release/v1")?.is_none());
+    let err = store
+        .transaction()
+        .prepare([create_at("refs/heads/release")], Fail::Immediately, Fail::Immediately)
+        .expect_err("a write must check the pack it actually locked");
+    assert!(matches!(
+        err,
+        gix_ref::file::transaction::prepare::Error::NameConflict { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn recheck_a_first_pack_before_writing_any_ref_or_reflog() -> crate::Result {
+    let (repo, store) = crate::file::store_writable("make_ref_repository.sh")?;
+    assert!(!store.packed_refs_path().exists());
+    let result = store.transaction().prepare(
+        [create_at("refs/heads/unrelated"), create_at("refs/heads/release")],
+        Fail::Immediately,
+        Fail::Immediately,
+    )?;
+    gix_testtools::git(repo.path(), "branch release/v1 HEAD")?;
+    gix_testtools::git(repo.path(), "pack-refs --all --prune")?;
+    let packed_before = std::fs::read(store.packed_refs_path())?;
+    let err = result
+        .commit(committer().to_ref(&mut TimeBuf::default()))
+        .expect_err("a new packed descendant precludes the entire transaction");
+    assert!(matches!(
+        err,
+        gix_ref::file::transaction::commit::Error::NameAvailability(
+            gix_ref::file::transaction::prepare::Error::NameConflict { .. }
+        )
+    ));
+    for name in ["refs/heads/unrelated", "refs/heads/release"] {
+        assert!(store.try_find_loose(name)?.is_none());
+        assert!(!store.reflog_exists(name)?);
+    }
+    assert_eq!(std::fs::read(store.packed_refs_path())?, packed_before);
+    assert!(store.try_find("refs/heads/release/v1")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn packed_namespace_conflicts_follow_the_physical_worktree_and_namespace_name() -> crate::Result {
+    let (_dir, mut store) = empty_store()?;
+    store.namespace = Some(gix_ref::namespace::expand("team")?);
+    store.write_reflog = gix_ref::store::WriteReflog::Disable;
+    let oid = crate::fixture_hash_kind().null();
+    std::fs::write(
+        store.packed_refs_path(),
+        format!("{oid} refs/namespaces/team/refs/heads/release/v1\n{oid} refs/heads/other/v1\n"),
+    )?;
+    let err = store
+        .transaction()
+        .prepare(
+            [create_at("main-worktree/refs/heads/release")],
+            Fail::Immediately,
+            Fail::Immediately,
+        )
+        .expect_err("a shared branch uses the same packed name through a worktree alias");
+    assert!(matches!(
+        err,
+        gix_ref::file::transaction::prepare::Error::NameConflict { .. }
+    ));
+    store
+        .transaction()
+        .prepare([create_at("refs/heads/other")], Fail::Immediately, Fail::Immediately)?
+        .commit(None)?;
+    assert!(
+        store.try_find_loose("refs/heads/other")?.is_some(),
+        "unrelated namespaces can reuse the branch name"
+    );
+    Ok(())
+}
+
+#[test]
+fn packing_a_new_parent_must_preserve_a_loose_child() -> crate::Result {
+    let (_dir, mut store) = empty_store()?;
+    store.write_reflog = gix_ref::store::WriteReflog::Disable;
+    store
+        .transaction()
+        .prepare(
+            [create_at("refs/heads/release/v1")],
+            Fail::Immediately,
+            Fail::Immediately,
+        )?
+        .commit(None)?;
+    let err = store
+        .transaction()
+        .packed_refs(PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(
+            Box::new(EmptyCommit),
+        ))
+        .prepare([create_at("refs/heads/release")], Fail::Immediately, Fail::Immediately)
+        .expect_err("packing a parent would shadow a loose child");
+    assert!(matches!(
+        err,
+        gix_ref::file::transaction::prepare::Error::NameConflict { .. }
+    ));
+    assert!(store.try_find_loose("refs/heads/release/v1")?.is_some());
+    assert!(!store.packed_refs_path().exists());
+    Ok(())
+}
+
+#[test]
+fn conflicting_creations_in_one_batch_fail_before_either_is_packed() -> crate::Result {
+    let (_dir, mut store) = empty_store()?;
+    store.write_reflog = gix_ref::store::WriteReflog::Disable;
+    let err = store
+        .transaction()
+        .packed_refs(PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(
+            Box::new(EmptyCommit),
+        ))
+        .prepare(
+            [create_at("refs/heads/release/v1"), create_at("refs/heads/release")],
+            Fail::Immediately,
+            Fail::Immediately,
+        )
+        .expect_err("a single pack cannot create an ancestor and descendant together");
+    assert!(matches!(
+        err,
+        gix_ref::file::transaction::prepare::Error::NameConflict { .. }
+    ));
+    assert!(!store.packed_refs_path().exists(), "neither edit reached the store");
+    Ok(())
+}
+
+#[test]
 fn packed_refs_lock_is_mandatory_for_multiple_ongoing_transactions_even_if_one_does_not_need_it() -> crate::Result {
     let (_dir, store) = empty_store()?;
     let ref_name = "refs/a";

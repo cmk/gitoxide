@@ -1,6 +1,5 @@
 use crate::{
     FullName, FullNameRef, Reference, Target, packed,
-    packed::transaction::buffer_into_transaction,
     store_impl::{
         file,
         file::{
@@ -38,10 +37,20 @@ impl Transaction<'_, '_> {
                 other => Err(other),
             })
             .and_then(|maybe_loose| match (maybe_loose, packed) {
-                (None, Some(packed)) => packed
-                    .try_find(name)
-                    .map(|opt| opt.map(Into::into))
-                    .map_err(Error::from),
+                (None, Some(packed)) => match possibly_adjust_name_for_prefixes(name) {
+                    Some(adjusted) => {
+                        let storage_name = packed::transaction::storage_name(
+                            adjusted,
+                            store.precompose_unicode,
+                            store.namespace.as_ref(),
+                        );
+                        packed
+                            .try_find_full_name(storage_name.as_ref())
+                            .map(|opt| opt.map(Into::into))
+                            .map_err(Error::from)
+                    }
+                    None => Ok(None),
+                },
                 (None, None) => Ok(None),
                 (maybe_loose, _) => Ok(maybe_loose),
             })
@@ -233,7 +242,7 @@ impl Transaction<'_, '_> {
     ///
     /// If the operation succeeds, the transaction can be committed or dropped to cause a rollback automatically.
     /// Rollbacks happen automatically on failure and they tend to be perfect.
-    /// This method is idempotent.
+    /// The original loose reference lock also protects same-value decisions until commit or rollback.
     pub fn prepare(
         self,
         edits: impl IntoIterator<Item = RefEdit>,
@@ -285,15 +294,8 @@ impl Transaction<'_, '_> {
             )
             .map_err(Error::PreprocessingFailed)?;
 
-        let mut maybe_updates_for_packed_refs = match self.packed_refs {
-            PackedRefs::DeletionsAndNonSymbolicUpdates(_)
-            | PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(_) => Some(0_usize),
-            PackedRefs::DeletionsOnly => None,
-        };
-        if maybe_updates_for_packed_refs.is_some()
-            || self.store.packed_refs_path().is_file()
-            || self.store.packed_refs_lock_path().is_file()
-        {
+        let pack_updates = !matches!(self.packed_refs, PackedRefs::DeletionsOnly);
+        if pack_updates || self.store.packed_refs_path().is_file() || self.store.packed_refs_lock_path().is_file() {
             let mut edits_for_packed_transaction = Vec::<RefEdit>::new();
             let mut needs_packed_refs_lookups = false;
             for edit in &updates {
@@ -311,78 +313,30 @@ impl Transaction<'_, '_> {
                     Some(n) => n,
                     None => continue,
                 };
-                if let Some(ref mut num_updates) = maybe_updates_for_packed_refs {
-                    if let Change::Update {
-                        new: Target::Object(_), ..
-                    } = edit.update.change
-                    {
-                        edits_for_packed_transaction.push(RefEdit {
-                            name,
-                            ..edit.update.clone()
-                        });
-                        *num_updates += 1;
-                        continue;
-                    }
-                }
-                match edit.update.change {
-                    Change::Update {
-                        expected: PreviousValue::ExistingMustMatch(_) | PreviousValue::MustExistAndMatch(_),
-                        ..
-                    } => needs_packed_refs_lookups = true,
-                    Change::Delete { .. } => {
-                        edits_for_packed_transaction.push(RefEdit {
-                            name,
-                            ..edit.update.clone()
-                        });
-                    }
-                    _ => {
-                        needs_packed_refs_lookups = true;
-                    }
+                needs_packed_refs_lookups = true;
+                let writes_packed = match &edit.update.change {
+                    Change::Delete { .. } => true,
+                    Change::Update { new, .. } => pack_updates && matches!(new, Target::Object(_)),
+                };
+                if writes_packed {
+                    edits_for_packed_transaction.push(RefEdit {
+                        name,
+                        ..edit.update.clone()
+                    });
                 }
             }
 
-            if !edits_for_packed_transaction.is_empty() || needs_packed_refs_lookups {
-                // What follows means that we will only create a transaction if we have to access packed refs for looking
-                // up current ref values, or that we definitely have a transaction if we need to make updates. Otherwise
-                // we may have no transaction at all which isn't required if we had none and would only try making deletions.
-                let packed_transaction: Option<_> =
-                    if maybe_updates_for_packed_refs.unwrap_or(0) > 0 || self.store.packed_refs_lock_path().is_file() {
-                        // We have to create a packed-ref even if it doesn't exist
-                        self.store
-                            .packed_transaction(packed_refs_lock_fail_mode)
-                            .map_err(|err| match err {
-                                file::packed::transaction::Error::BufferOpen(err) => Error::from(err),
-                                file::packed::transaction::Error::TransactionLock(err) => {
-                                    Error::PackedTransactionAcquire(err)
-                                }
-                            })?
-                            .into()
-                    } else {
-                        // A packed transaction is optional - we only have deletions that can't be made if
-                        // no packed-ref file exists anyway
-                        self.store
-                            .assure_packed_refs_uptodate()?
-                            .map(|p| {
-                                buffer_into_transaction(
-                                    p,
-                                    packed_refs_lock_fail_mode,
-                                    self.store.precompose_unicode,
-                                    self.store.namespace.clone(),
-                                )
-                                .map_err(Error::PackedTransactionAcquire)
-                            })
-                            .transpose()?
-                    };
-                if let Some(transaction) = packed_transaction {
-                    self.packed_transaction = Some(match &mut self.packed_refs {
-                        PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(f)
-                        | PackedRefs::DeletionsAndNonSymbolicUpdates(f) => {
-                            transaction.prepare(&mut edits_for_packed_transaction.into_iter(), &**f)?
-                        }
-                        PackedRefs::DeletionsOnly => transaction
-                            .prepare(&mut edits_for_packed_transaction.into_iter(), &gix_object::find::Never)?,
-                    });
-                }
+            if needs_packed_refs_lookups {
+                let transaction = self.store.packed_transaction(packed_refs_lock_fail_mode)?;
+                self.packed_transaction = Some(match &mut self.packed_refs {
+                    PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(f)
+                    | PackedRefs::DeletionsAndNonSymbolicUpdates(f) => {
+                        transaction.prepare(&mut edits_for_packed_transaction.into_iter(), &**f)?
+                    }
+                    PackedRefs::DeletionsOnly => {
+                        transaction.prepare(&mut edits_for_packed_transaction.into_iter(), &gix_object::find::Never)?
+                    }
+                });
             }
         }
 
@@ -427,6 +381,49 @@ impl Transaction<'_, '_> {
                 }
             }
         }
+        let mut creations = std::collections::BTreeSet::new();
+        for edit in &updates {
+            if let Change::Update { expected, log, .. } = &edit.update.change {
+                // Existing loose and packed refs have already supplied their previous target.
+                if log.mode == RefLog::Only || matches!(expected, PreviousValue::MustExistAndMatch(_)) {
+                    continue;
+                }
+                if let Some(name) = possibly_adjust_name_for_prefixes(edit.update.name.as_ref()) {
+                    let (base, relative) = store.reference_path_with_base(edit.update.name.as_ref());
+                    if let Some((_, child)) = loose::iter::SortedLoosePaths::at(
+                        &base.join(relative),
+                        base.into_owned(),
+                        None,
+                        None,
+                        store.precompose_unicode,
+                    )
+                    .next()
+                    .transpose()?
+                    {
+                        return Err(Error::NameConflict {
+                            name: edit.update.name.clone(),
+                            existing: child,
+                        });
+                    }
+                    creations.insert(packed::transaction::storage_name(
+                        name,
+                        store.precompose_unicode,
+                        store.namespace.as_ref(),
+                    ));
+                }
+            }
+        }
+        if !creations.is_empty() {
+            check_available_names(
+                &creations,
+                self.packed_transaction.as_ref().and_then(packed::Transaction::buffer),
+            )?;
+            if self.packed_transaction.is_none() {
+                // Independent loose creations can prepare together. Lock packed-refs and check again
+                // before publishing, in case a pack first appears while they are prepared.
+                self.deferred_packed_check = Some((creations, packed_refs_lock_fail_mode));
+            }
+        }
         self.updates = Some(updates);
         Ok(self)
     }
@@ -446,6 +443,41 @@ impl Transaction<'_, '_> {
     }
 }
 
+pub(super) fn check_available_names(
+    creations: &std::collections::BTreeSet<FullName>,
+    packed: Option<&packed::Buffer>,
+) -> Result<(), Error> {
+    use gix_object::bstr::ByteSlice;
+    for name in creations {
+        let conflict = |existing: &FullNameRef| Error::NameConflict {
+            name: name.clone(),
+            existing: existing.to_owned(),
+        };
+        for slash in name.as_bstr().find_iter(b"/") {
+            let ancestor = FullNameRef::new_unchecked(name.as_bstr()[..slash].as_bstr());
+            if creations.contains(ancestor) {
+                return Err(conflict(ancestor));
+            }
+            if let Some(buffer) = packed {
+                if buffer.try_find_full_name(ancestor)?.is_some() {
+                    return Err(conflict(ancestor));
+                }
+            }
+        }
+        if let Some(buffer) = packed {
+            if buffer.try_find_full_name(name.as_ref())?.is_some() {
+                return Err(conflict(name.as_ref()));
+            }
+            let mut prefix = name.0.clone();
+            prefix.push(b'/');
+            if let Some(child) = buffer.iter_prefixed(prefix)?.next().transpose()? {
+                return Err(conflict(child.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn possibly_adjust_name_for_prefixes(name: &FullNameRef) -> Option<FullName> {
     match name.category_and_short_name() {
         Some((c, sn)) => {
@@ -454,10 +486,7 @@ fn possibly_adjust_name_for_prefixes(name: &FullNameRef) -> Option<FullName> {
             match c {
                 Bisect | Rewritten | WorktreePrivate | LinkedPseudoRef { .. } | PseudoRef | MainPseudoRef => None,
                 Tag | LocalBranch | RemoteBranch | Note => name.into(),
-                MainRef | LinkedRef { .. } => sn
-                    .category()
-                    .is_some_and(|cat| !cat.is_worktree_private())
-                    .then_some(sn),
+                MainRef | LinkedRef { .. } => sn.category().is_none_or(|cat| !cat.is_worktree_private()).then_some(sn),
             }
             .map(ToOwned::to_owned)
         }
@@ -485,6 +514,13 @@ mod error {
         PackedTransactionPrepare(#[from] packed::transaction::prepare::Error),
         #[error("The packed ref file could not be parsed")]
         PackedFind(#[from] packed::find::Error),
+        #[error("Could not iterate the packed reference names")]
+        PackedIteration(#[from] packed::iter::Error),
+        #[error("Cannot create {name:?} because it conflicts with {existing:?}")]
+        NameConflict {
+            name: crate::FullName,
+            existing: crate::FullName,
+        },
         #[error("Edit preprocessing failed with an error")]
         PreprocessingFailed(#[source] std::io::Error),
         #[error("A lock could not be obtained for reference {full_name:?}")]
@@ -514,6 +550,15 @@ mod error {
         },
         #[error("Could not read reference")]
         ReferenceDecode(#[from] file::loose::reference::decode::Error),
+    }
+
+    impl From<file::packed::transaction::Error> for Error {
+        fn from(err: file::packed::transaction::Error) -> Self {
+            match err {
+                file::packed::transaction::Error::BufferOpen(err) => err.into(),
+                file::packed::transaction::Error::TransactionLock(err) => Error::PackedTransactionAcquire(err),
+            }
+        }
     }
 }
 
