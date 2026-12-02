@@ -62,13 +62,17 @@ impl Transaction<'_, '_> {
     }
 
     fn lock_ref_and_apply_change(
-        store: &file::Store,
+        &mut self,
         lock_fail_mode: gix_lock::acquire::Fail,
-        packed: Option<&packed::Buffer>,
         change: &mut Edit,
-        direct_to_packed_refs: bool,
     ) -> Result<(), Error> {
         use std::io::Write;
+        let store = self.store;
+        let packed = self.packed_transaction.as_ref().and_then(packed::Transaction::buffer);
+        let direct_to_packed_refs = matches!(
+            self.packed_refs,
+            PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(_)
+        );
         assert!(
             change.lock.is_none(),
             "locks can only be acquired once and it's all or nothing"
@@ -212,6 +216,9 @@ impl Transaction<'_, '_> {
                 } else if keep_lock_for_loose_source_delete {
                     Some(lock.close()?)
                 } else {
+                    // The protected value selected a no-op. Keep its lock through commit or rollback
+                    // without ever renaming the empty lockfile over the reference.
+                    self.loose_ref_guards.push(lock.close()?);
                     None
                 }
             }
@@ -381,16 +388,7 @@ impl Transaction<'_, '_> {
 
         for cid in 0..updates.len() {
             let change = &mut updates[cid];
-            if let Err(err) = Self::lock_ref_and_apply_change(
-                self.store,
-                ref_files_lock_fail_mode,
-                self.packed_transaction.as_ref().and_then(packed::Transaction::buffer),
-                change,
-                matches!(
-                    self.packed_refs,
-                    PackedRefs::DeletionsAndNonSymbolicUpdatesRemoveLooseSourceReference(_)
-                ),
-            ) {
+            if let Err(err) = self.lock_ref_and_apply_change(ref_files_lock_fail_mode, change) {
                 let err = match err {
                     Error::LockAcquire {
                         source,

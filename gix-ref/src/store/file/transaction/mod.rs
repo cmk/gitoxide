@@ -130,40 +130,22 @@ impl<'p> Transaction<'_, 'p> {
         Ok(self)
     }
 
-    /// Ensure the prepared edit named `name` holds the lock for its loose reference path.
+    /// Verify that this transaction was prepared with an edit for `name`.
     ///
-    /// A transaction that already holds the named lock is unchanged. This is useful when a no-op update released its
-    /// ordinary update lock, but its caller must still exclude a concurrent loose reference update before revalidating
-    /// an external precondition.
+    /// Preparation holds the original loose reference lock even for a same-value update. This check
+    /// never has to acquire a second lock, so the supplied lock failure mode has no effect.
     pub fn ensure_ref_lock(
-        mut self,
+        self,
         name: &crate::FullNameRef,
-        lock_fail_mode: gix_lock::acquire::Fail,
+        _lock_fail_mode: gix_lock::acquire::Fail,
     ) -> Result<Self, ensure_ref_lock::Error> {
-        let (base, relative_path) = self.store.reference_path_with_base(name);
-        let updates = self.updates.as_mut().ok_or(ensure_ref_lock::Error::Unprepared)?;
-        let mut matches = updates.iter_mut().filter(|edit| edit.update.name.as_ref() == name);
-        let edit = matches
+        let updates = self.updates.as_ref().ok_or(ensure_ref_lock::Error::Unprepared)?;
+        let mut matches = updates.iter().filter(|edit| edit.update.name.as_ref() == name);
+        matches
             .next()
             .ok_or_else(|| ensure_ref_lock::Error::MissingEdit { name: name.to_owned() })?;
         if matches.next().is_some() {
             return Err(ensure_ref_lock::Error::AmbiguousEdit { name: name.to_owned() });
-        }
-        if edit.lock.is_none() {
-            let marker = gix_lock::Marker::acquire_to_hold_resource(
-                base.join(relative_path.as_ref()),
-                lock_fail_mode,
-                Some(base.into_owned()),
-            )
-            .map_err(|source| ensure_ref_lock::Error::LockAcquire {
-                source,
-                name: name.to_owned(),
-            })?;
-            if matches!(edit.update.change, crate::transaction::Change::Update { .. }) {
-                self.loose_ref_guards.push(marker);
-            } else {
-                edit.lock = Some(marker);
-            }
         }
         Ok(self)
     }
