@@ -15,6 +15,10 @@ impl Transaction<'_, '_> {
     /// On error the transaction may have been performed partially, depending on the nature of the error, and no attempt to roll back
     /// partial changes is made.
     ///
+    /// If no packed store existed during preparation, creating a shared reference first takes
+    /// the packed lock with the configured failure mode and checks whether a conflicting name
+    /// appeared. A failure at this check leaves all references and reflogs untouched.
+    ///
     /// In this stage, we perform the following operations:
     ///
     /// * update the ref log
@@ -30,6 +34,16 @@ impl Transaction<'_, '_> {
     }
 
     fn commit_inner(self, committer: Option<gix_actor::SignatureRef<'_>>) -> Result<Vec<RefEdit>, Error> {
+        let _packed_guard = if let Some((names, lock_mode)) = self.deferred_packed_check {
+            let guard = self
+                .store
+                .packed_transaction(lock_mode)
+                .map_err(super::prepare::Error::from)?;
+            super::prepare::check_available_names(&names, guard.buffer())?;
+            Some(guard)
+        } else {
+            None
+        };
         let mut updates = self.updates.expect("BUG: must call prepare before commit");
         let delete_loose_refs = matches!(
             self.packed_refs,
@@ -188,6 +202,8 @@ mod error {
     #[derive(Debug, thiserror::Error)]
     #[expect(missing_docs)]
     pub enum Error {
+        #[error("Could not validate reference names before committing")]
+        NameAvailability(#[from] file::transaction::prepare::Error),
         #[error("The packed-ref transaction could not be committed")]
         PackedTransactionCommit(#[source] packed::transaction::commit::Error),
         #[error("Edit preprocessing failed with error")]

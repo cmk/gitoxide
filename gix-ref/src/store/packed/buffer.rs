@@ -23,11 +23,7 @@ pub mod open {
 
     /// Initialization
     impl packed::Buffer {
-        fn open_with_backing(
-            backing: packed::Backing,
-            path: PathBuf,
-            object_hash: gix_hash::Kind,
-        ) -> Result<Self, Error> {
+        fn open_with_backing(backing: packed::Backing, object_hash: gix_hash::Kind) -> Result<Self, Error> {
             let (backing, offset) = {
                 let (offset, sorted) = {
                     let mut input = backing.as_ref();
@@ -65,7 +61,6 @@ pub mod open {
             Ok(packed::Buffer {
                 offset,
                 data: backing,
-                path,
                 object_hash,
             })
         }
@@ -91,7 +86,7 @@ pub mod open {
                     },
                 )
             };
-            Self::open_with_backing(backing, path, object_hash)
+            Self::open_with_backing(backing, object_hash)
         }
 
         /// Open a buffer from `bytes`, which is the content of a typical `packed-refs` file, parsing object ids as
@@ -101,7 +96,7 @@ pub mod open {
         /// If that's not the case, they will be sorted on the fly.
         pub fn from_bytes(bytes: &[u8], object_hash: gix_hash::Kind) -> Result<Self, Error> {
             let backing = packed::Backing::InMemory(bytes.into());
-            Self::open_with_backing(backing, PathBuf::from("<memory>"), object_hash)
+            Self::open_with_backing(backing, object_hash)
         }
     }
 

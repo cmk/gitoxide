@@ -76,6 +76,7 @@ impl file::Store {
             packed_transaction: None,
             updates: None,
             loose_ref_guards: Vec::new(),
+            deferred_packed_check: None,
             packed_refs: PackedRefs::default(),
         }
     }

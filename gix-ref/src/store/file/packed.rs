@@ -4,17 +4,14 @@ use crate::store_impl::{file, packed};
 
 impl file::Store {
     /// Return a packed transaction ready to receive updates. Use this to create or update `packed-refs`.
-    /// Note that if you already have a [`packed::Buffer`] then use its [`packed::Buffer::into_transaction()`] method instead.
+    /// Open the current file under its lock, even if a cached snapshot has the same timestamp.
     pub(crate) fn packed_transaction(
         &self,
         lock_mode: gix_lock::acquire::Fail,
     ) -> Result<packed::Transaction, transaction::Error> {
         let lock = gix_lock::File::acquire_to_update_resource(self.packed_refs_path(), lock_mode, None)?;
-        // We 'steal' the possibly existing packed buffer which may safe time if it's already there and fresh.
-        // If nothing else is happening, nobody will get to see the soon stale buffer either, but if so, they will pay
-        // for reloading it. That seems preferred over always loading up a new one.
         Ok(packed::Transaction::new_from_pack_and_lock(
-            self.assure_packed_refs_uptodate()?,
+            self.open_packed_buffer()?,
             lock,
             self.precompose_unicode,
             self.namespace.clone(),
