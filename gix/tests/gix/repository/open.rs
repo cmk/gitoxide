@@ -460,6 +460,49 @@ mod object_format_extension {
     use crate::util::named_subrepo_opts;
 
     #[test]
+    fn worktree_config_requires_an_explicit_version() -> crate::Result {
+        let root = gix_testtools::tempfile::tempdir()?;
+        let repo = gix::init(root.path())?;
+        let config = repo.git_dir().join("config");
+        std::fs::write(repo.git_dir().join("config.worktree"), b"[invalid\n")?;
+        std::fs::write(&config, b"[extensions]\nworktreeConfig = true\n")?;
+        gix::open_opts(root.path(), gix::open::Options::isolated())?;
+        for version in ["0", "1"] {
+            std::fs::write(
+                &config,
+                format!("[core]\nrepositoryFormatVersion={version}\n[extensions]\nworktreeConfig=true\n"),
+            )?;
+            assert!(
+                gix::open_opts(root.path(), gix::open::Options::isolated()).is_err(),
+                "an explicit supported version selects the malformed worktree config"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repository_format_uses_git_integer_radices() -> crate::Result {
+        let root = gix_testtools::tempfile::tempdir()?;
+        let repo = gix::init(root.path())?;
+        let config = repo.git_dir().join("config");
+        for version in ["0x1", "+0X01", "01"] {
+            std::fs::write(
+                &config,
+                format!("[core]\nrepositoryFormatVersion={version}\n[extensions]\nobjectFormat=sha1\n"),
+            )?;
+            gix::open_opts(root.path(), gix::open::Options::isolated())?;
+        }
+        for version in ["08", "0x", "0x2"] {
+            std::fs::write(&config, format!("[core]\nrepositoryFormatVersion={version}\n"))?;
+            assert!(
+                gix::open_opts(root.path(), gix::open::Options::isolated()).is_err(),
+                "invalid and unsupported format versions refuse open"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_object_format_on_v0_repo() -> crate::Result {
         // objectFormat is a "v1-only" extension: git refuses to operate on a version-0 repo that
         // sets it, even for sha1 (unlike grandfathered extensions like preciousObjects, which v0
