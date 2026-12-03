@@ -328,6 +328,16 @@ git init type-mismatch-icase
   rm file-is-dir && mkdir File-is-Dir && >File-is-Dir/b
 )
 
+git init file-gitlink-conflict
+(cd file-gitlink-conflict
+  >d && git add d && git commit -m seed
+  git update-index --force-remove d
+  git update-index --index-info <<EOF
+100644 $(git rev-parse HEAD:d) 1	d
+160000 $(git rev-parse HEAD) 3	d
+EOF
+)
+
 git init type-mismatch-icase-clash-dir-is-file
 (cd type-mismatch-icase-clash-dir-is-file
   empty_oid=$(git hash-object -w --stdin </dev/null)
