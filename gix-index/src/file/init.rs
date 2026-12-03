@@ -103,7 +103,11 @@ impl File {
 
         let (state, checksum) = State::from_bytes(&data, mtime, object_hash, options)?;
         let mut file = File { state, path, checksum };
-        if let Some(mut link) = file.link.take() {
+        if let Some(link) = file
+            .link
+            .take()
+            .filter(|link| !options.null_link_uses_primary_entries || !link.shared_index_checksum.is_null())
+        {
             link.dissolve_into(&mut file, object_hash, skip_hash, options)?;
         }
 

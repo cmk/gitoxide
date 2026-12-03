@@ -408,8 +408,9 @@ fn resolve_file_type_with_index(
                         index.entry_closest_to_directory_or_directory_icase(rela_path.as_bstr(), true, accelerate);
                     let directory_matches_exactly = icase_dir.is_some_and(|dir| {
                         let path = dir.path(index);
-                        let slash_idx = path.rfind_byte(b'/').expect("dir");
-                        path[..slash_idx].as_bstr() == rela_path
+                        // A conflicting gitlink can represent the directory itself.
+                        path.rfind_byte(b'/')
+                            .is_some_and(|slash| path[..slash].as_bstr() == rela_path)
                     });
                     if directory_matches_exactly {
                         icase_directory_to_kinds(icase_dir)

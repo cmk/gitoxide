@@ -687,6 +687,62 @@ fn v2_split_index() {
 }
 
 #[test]
+fn zero_link_uses_entries_at_the_end_of_a_shared_index_chain() -> gix_testtools::Result {
+    fn finish(mut bytes: Vec<u8>, hash: gix_hash::Kind) -> gix_testtools::Result<(Vec<u8>, gix_hash::ObjectId)> {
+        let mut digest = gix_hash::hasher(hash);
+        digest.update(&bytes);
+        let id = digest.try_finalize()?;
+        bytes.extend_from_slice(id.as_slice());
+        Ok((bytes, id))
+    }
+    let hash = gix_testtools::object_hash();
+    let path = crate::fixture_index_path("v2_split_index");
+    let expected = gix_index::File::at(&path, hash, false, Default::default())?;
+    let original = std::fs::read(find_shared_index_for(&path))?;
+    let (payload, previous) = original.split_at(original.len() - hash.len_in_bytes());
+    let mut backing = payload.to_vec();
+    backing.extend_from_slice(b"link");
+    backing.extend_from_slice(&(hash.len_in_bytes() as u32).to_be_bytes());
+    backing.extend_from_slice(hash.null().as_slice());
+    let (backing, id) = finish(backing, hash)?;
+    let tmp = gix_testtools::tempfile::tempdir()?;
+    let backing_path = tmp.path().join(format!("sharedindex.{id}"));
+    std::fs::write(&backing_path, backing)?;
+    std::fs::write(tmp.path().join(format!("sharedindex.{}", hash.null())), b"unselected")?;
+    let mut primary = std::fs::read(path)?;
+    primary.truncate(primary.len() - hash.len_in_bytes());
+    let offset = primary
+        .windows(previous.len())
+        .position(|window| window == previous)
+        .expect("the split fixture names its shared index");
+    primary[offset..offset + previous.len()].copy_from_slice(id.as_slice());
+    let primary_path = tmp.path().join("index");
+    std::fs::write(&primary_path, finish(primary, hash)?.0)?;
+    let options = gix_index::decode::Options {
+        null_link_uses_primary_entries: true,
+        ..Default::default()
+    };
+    let direct = gix_index::File::at(backing_path, hash, false, options)?;
+    assert!(
+        !direct.entries().is_empty(),
+        "the primary entries survive a direct null link"
+    );
+    let nested = gix_index::File::at(primary_path, hash, false, options)?;
+    let entries = |f: &gix_index::File| {
+        f.entries()
+            .iter()
+            .map(|e| (e.path(f).to_owned(), e.id, e.mode))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        entries(&nested),
+        entries(&expected),
+        "the outer split bitmaps consume the terminal entries"
+    );
+    Ok(())
+}
+
+#[test]
 fn v2_split_index_recursion_is_handled_gracefully() {
     let err = try_file("v2_split_index_recursive", false).expect_err("recursion fails gracefully");
     assert!(matches!(
