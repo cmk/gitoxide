@@ -40,10 +40,16 @@ impl StageOne {
         )?;
 
         let is_bare = util::config_bool_opt(&config, &Core::BARE, "core.bare", lenient)?;
-        let repo_format_version = Core::REPOSITORY_FORMAT_VERSION
-            .try_into_usize(config.integer("core.repositoryFormatVersion"))?
-            .unwrap_or_default();
-        let object_hash = match (repo_format_version, config.string(Extensions::OBJECT_FORMAT)) {
+        let repo_format_version = Core::REPOSITORY_FORMAT_VERSION.try_into_usize(
+            config
+                .string(Core::REPOSITORY_FORMAT_VERSION)
+                .map(parse_format_version)
+                .transpose(),
+        )?;
+        let object_hash = match (
+            repo_format_version.unwrap_or_default(),
+            config.string(Extensions::OBJECT_FORMAT),
+        ) {
             // objectFormat is a repository format version 1 extension.
             (1, Some(format)) => Extensions::OBJECT_FORMAT.try_into_object_format(format)?,
             (0, Some(_)) => return Err(Error::ObjectFormatRequiresV1),
@@ -51,13 +57,14 @@ impl StageOne {
             (version, _) => return Err(Error::UnsupportedRepositoryFormatVersion { version }),
         };
 
-        let extension_worktree = util::config_bool(
-            &config,
-            &Extensions::WORKTREE_CONFIG,
-            "extensions.worktreeConfig",
-            false,
-            lenient,
-        )?;
+        let extension_worktree = repo_format_version.is_some()
+            && util::config_bool(
+                &config,
+                &Extensions::WORKTREE_CONFIG,
+                "extensions.worktreeConfig",
+                false,
+                lenient,
+            )?;
         if extension_worktree {
             let worktree_config = load_config(
                 git_dir.join("config.worktree"),
@@ -93,6 +100,32 @@ impl StageOne {
             protect_windows,
         })
     }
+}
+
+/// Core Git reads the format version as a scaled integer with base autodetection.
+fn parse_format_version(raw: crate::bstr::BString) -> Result<i64, gix_config::value::Error> {
+    let invalid = || gix_config::value::Error::new("Invalid repository format version", raw.clone());
+    let text = std::str::from_utf8(&raw).map_err(|_| invalid())?.trim_ascii_start();
+    let (number, factor) = match text.as_bytes().last() {
+        Some(b'k' | b'K') => (&text[..text.len() - 1], 1 << 10),
+        Some(b'm' | b'M') => (&text[..text.len() - 1], 1 << 20),
+        Some(b'g' | b'G') => (&text[..text.len() - 1], 1 << 30),
+        _ => (text, 1),
+    };
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    let (radix, digits) = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        (16, hex)
+    } else if digits.starts_with('0') {
+        (8, digits)
+    } else {
+        (10, digits)
+    };
+    if digits.starts_with(['+', '-']) {
+        return Err(invalid());
+    }
+    let magnitude = i64::from_str_radix(digits, radix).map_err(|_| invalid())?;
+    let value = if number.starts_with('-') { -magnitude } else { magnitude };
+    value.checked_mul(factor).ok_or_else(invalid)
 }
 
 /// Return the object hash for a repository that does not set `extensions.objectFormat`.
