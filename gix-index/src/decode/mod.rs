@@ -71,6 +71,9 @@ pub struct Options {
     /// Decoded entries may be larger than their encoded records. `None` uses
     /// `alloc_limit_bytes`; path and extension allocations always use that original limit.
     pub entry_alloc_limit_bytes: Option<usize>,
+    /// On opening a file, stop split-index resolution at an all-zero backing
+    /// checksum and keep this index's entries. Applies at every link depth.
+    pub null_link_uses_primary_entries: bool,
 }
 
 impl State {
@@ -86,6 +89,7 @@ impl State {
             expected_checksum,
             alloc_limit_bytes,
             entry_alloc_limit_bytes,
+            ..
         }: Options,
     ) -> Result<(Self, Option<gix_hash::ObjectId>), Error> {
         let _span = gix_features::trace::detail!("gix_index::State::from_bytes()", options = ?_options);
