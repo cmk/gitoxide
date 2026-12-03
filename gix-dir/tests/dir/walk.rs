@@ -4464,6 +4464,24 @@ fn type_mismatch_ignore_case() {
 }
 
 #[test]
+fn ignore_case_with_conflicting_file_and_gitlink_at_the_same_path() {
+    let root = fixture("file-gitlink-conflict");
+    let (_, entries) = collect(&root, None, |keep, ctx| {
+        walk(
+            &root,
+            ctx,
+            walk::Options {
+                emit_tracked: true,
+                ignore_case: true,
+                ..options()
+            },
+            keep,
+        )
+    });
+    assert_eq!(entries, [entry("d", Tracked, File)]);
+}
+
+#[test]
 fn type_mismatch_ignore_case_clash_dir_is_file() {
     let root = fixture("type-mismatch-icase-clash-dir-is-file");
     let ((out, _root), entries) = try_collect_filtered_opts_collect(
