@@ -138,6 +138,78 @@ mod decode_entry {
         );
     }
 
+    #[test]
+    fn decode_buffer_respects_each_allocation_limit() -> gix_testtools::Result {
+        // The one- and two-link chains share a 1181-byte base. The one-link
+        // chain needs 2398 bytes to keep both work buffers and instructions together.
+        for (offset, limit) in [(3033, 1181), (3569, 1181), (3569, 2397), (3569, 2398), (1968, 187)] {
+            let expected = decode_entry_at_offset(offset);
+            let pack = pack_at(SMALL_PACK).with_alloc_limit_bytes(Some(limit));
+            for capacity in [0, limit - 1] {
+                let mut out = Vec::with_capacity(capacity);
+                pack.decode_entry(
+                    pack.entry(offset)?,
+                    &mut out,
+                    &mut Default::default(),
+                    &|_, _| None,
+                    &mut cache::Never,
+                )?;
+                assert_eq!(out, expected, "the storage layout must not change the object");
+                assert!(
+                    out.capacity() <= limit,
+                    "offset {offset}, initial capacity {capacity}: {} exceeds {limit}",
+                    out.capacity()
+                );
+            }
+        }
+        let pack = pack_at(SMALL_PACK).with_alloc_limit_bytes(Some(1180));
+        let mut out = Vec::new();
+        let result = pack.decode_entry(
+            pack.entry(3033)?,
+            &mut out,
+            &mut Default::default(),
+            &|_, _| None,
+            &mut cache::Never,
+        );
+        assert!(
+            matches!(result, Err(gix_pack::data::decode::Error::OutOfMemory)),
+            "the base itself must still fit even for a smaller result"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_base_can_fill_the_allocation_limit_before_reading_instructions() -> gix_testtools::Result {
+        let base = decode_entry_at_offset(2392);
+        let expected = decode_entry_at_offset(3569);
+        let pack = pack_at(SMALL_PACK).with_alloc_limit_bytes(Some(base.len()));
+        // Use the same compressed instructions with a base supplied by the resolver.
+        let mut entry = pack.entry(3569)?;
+        entry.header = gix_pack::data::entry::Header::RefDelta {
+            base_id: crate::hex_to_id("78bed30acc35358406b51120a2e7d29a0cebd6c1"),
+        };
+        let mut out = Vec::new();
+        pack.decode_entry(
+            entry,
+            &mut out,
+            &mut Default::default(),
+            &|_, buf| {
+                buf.clone_from(&base);
+                Some(ResolvedBase::OutOfPack {
+                    kind: gix_object::Kind::Blob,
+                    end: base.len(),
+                })
+            },
+            &mut cache::Never,
+        )?;
+        assert_eq!(out, expected, "reading instructions must preserve the supplied base");
+        assert!(
+            out.capacity() <= base.len(),
+            "no room for instructions in the base buffer"
+        );
+        Ok(())
+    }
+
     fn decode_entry_at_offset(offset: u64) -> Vec<u8> {
         fn resolve_with_panic(_oid: &gix_hash::oid, _out: &mut Vec<u8>) -> Option<ResolvedBase> {
             panic!("should not want to resolve an id here")
