@@ -99,7 +99,8 @@ impl Store {
     }
 
     /// Return the object identified by the given [`ObjectId`][gix_hash::ObjectId] if present in this database,
-    /// writing its raw data into the given `out` buffer.
+    /// writing its raw data into the given `out` buffer. The file must contain
+    /// exactly one complete zlib stream.
     ///
     /// Returns `Err` if there was an error locating or reading the object. Returns `Ok<None>` if
     /// there was no such object.
@@ -147,7 +148,7 @@ impl Store {
         let mut header = [0_u8; HEADER_MAX_SIZE];
 
         let mut inflate = gix_zlib::Inflate::default();
-        let (status, consumed_in, consumed_out) =
+        let (mut status, _consumed_in, consumed_out) =
             inflate.once(&map, &mut header).map_err(|e| Error::DecompressFile {
                 source: e,
                 path: path.to_owned(),
@@ -176,42 +177,54 @@ impl Store {
             });
         }
 
-        // If the first inflate already reached the end of the stream, the fixed-size `header` buffer
-        // contains the complete decompressed object. In that case we can avoid allocating the full
-        // output buffer and a second streaming inflate pass.
         out.clear();
         if status == gix_zlib::Status::StreamEnd {
-            if consumed_out as u64 != size + header_size as u64 {
-                return Err(Error::SizeMismatch {
-                    expected: size + header_size as u64,
-                    actual: consumed_out as u64,
-                    path,
-                });
-            }
             out.extend_from_slice(&header[header_size..consumed_out]);
         } else {
             out.resize(size_usize, 0);
             out[..decompressed_body_prefix_len].copy_from_slice(&header[header_size..consumed_out]);
 
-            let mut input = &map[consumed_in..];
-            let num_decompressed_bytes = gix_zlib::stream::inflate::read(
-                &mut input,
-                &mut inflate.state,
-                &mut out[decompressed_body_prefix_len..],
-            )
-            .map_err(|e| Error::Io {
-                source: e,
-                action: "inflate",
-                path: path.to_owned(),
-            })?;
-
-            if num_decompressed_bytes as u64 + decompressed_body_prefix_len as u64 != size {
-                return Err(Error::SizeMismatch {
-                    expected: size,
-                    actual: num_decompressed_bytes as u64 + decompressed_body_prefix_len as u64,
-                    path,
-                });
+            // Filling the body buffer alone doesn't establish that we read the
+            // trailer. A single call may consume only part of a large mapping.
+            while status != gix_zlib::Status::StreamEnd {
+                let before_in = inflate.state.total_in();
+                let before_out = inflate.state.total_out();
+                status = inflate
+                    .state
+                    .decompress(
+                        &map[before_in as usize..],
+                        &mut out[before_out as usize - header_size..],
+                        gix_zlib::FlushDecompress::None,
+                    )
+                    .map_err(|err| Error::DecompressFile {
+                        source: err.into(),
+                        path: path.clone(),
+                    })?;
+                if inflate.state.total_in() == before_in && inflate.state.total_out() == before_out {
+                    break;
+                }
             }
+        }
+        let actual = inflate.state.total_out() - header_size as u64;
+        if actual != size {
+            return Err(Error::SizeMismatch {
+                expected: size,
+                actual,
+                path,
+            });
+        }
+        if status != gix_zlib::Status::StreamEnd {
+            return Err(Error::DecompressFile {
+                source: gix_zlib::inflate::Error::Status(status),
+                path,
+            });
+        }
+        if inflate.state.total_in() != map.len() as u64 {
+            return Err(Error::Io {
+                source: io::Error::new(io::ErrorKind::InvalidData, "trailing data after loose object"),
+                action: "inflate",
+                path,
+            });
         }
         Ok(Some(gix_object::Data {
             kind,

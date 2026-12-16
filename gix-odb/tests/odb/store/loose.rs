@@ -413,6 +413,37 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
     }
 
     #[test]
+    fn full_reads_require_one_complete_zlib_stream() -> crate::Result {
+        use gix_object::Write;
+
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let db = loose::Store::at(dir.path(), loose::Options::default());
+        let mut buf = Vec::new();
+        // A two-digit blob length uses eight header bytes. Exercise both sides
+        // of the initial 64-byte inflate buffer, including the exact fit.
+        for size in [0, 55, 56, 57, 4096] {
+            let data = vec![b'x'; size];
+            let id = db.write_buf(Kind::Blob, &data)?;
+            let path = db.object_path(&id);
+            let mut encoded = std::fs::read(&path)?;
+            assert_eq!(db.try_find(&id, &mut buf)?.expect("just written").data, data);
+
+            // The store publishes read-only files.
+            std::fs::rename(&path, path.with_extension("original"))?;
+            std::fs::write(&path, &encoded[..encoded.len() - 1])?;
+            assert!(
+                db.try_find(&id, &mut buf).is_err(),
+                "truncated trailer for {size} bytes"
+            );
+
+            encoded.push(0);
+            std::fs::write(&path, encoded)?;
+            assert!(db.try_find(&id, &mut buf).is_err(), "trailing byte for {size} bytes");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn blob_big_respects_alloc_limit_bytes() -> crate::Result {
         let id = hex_to_id("a706d7cd20fc8ce71489f34b50cf01011c104193");
         let db = limited_ldb(1);
