@@ -79,6 +79,21 @@ where
         decoded_object_size(size, self.alloc_limit_bytes)
     }
 
+    fn resize_decode_buffer(&self, buf: &mut Vec<u8>, size: usize) -> Result<(), Error> {
+        let additional = size.saturating_sub(buf.len());
+        if let Some(limit) = self.alloc_limit_bytes {
+            if size > limit {
+                return Err(Error::OutOfMemory);
+            }
+            // Amortized growth can exceed the limit even when the requested length fits.
+            buf.try_reserve_exact(additional)?;
+        } else {
+            buf.try_reserve(additional)?;
+        }
+        buf.resize(size, 0);
+        Ok(())
+    }
+
     /// Decompress the given `entry` into `out` and return the amount of bytes read from the pack data.
     /// Note that `inflate` is not reset after usage, but will be reset before using it.
     ///
@@ -174,7 +189,7 @@ where
         inflate.once(&self.data[offset..], out).map_err(Into::into)
     }
 
-    /// Decode an entry, resolving delta's as needed, while growing the `out` vector if there is not enough
+    /// Decode an entry, resolving deltas as needed, while growing the `out` vector if there is not enough
     /// space to hold the result object.
     ///
     /// The `entry` determines which object to decode, and is commonly obtained with the help of a pack index file or through pack iteration.
@@ -197,10 +212,7 @@ where
         match entry.header {
             Tree | Blob | Commit | Tag => {
                 let size = self.decoded_object_size(entry.decompressed_size)?;
-                if let Some(additional) = size.checked_sub(out.len()) {
-                    out.try_reserve(additional)?;
-                }
-                out.resize(size, 0);
+                self.resize_decode_buffer(out, size)?;
                 self.decompress_entry(&entry, inflate, out.as_mut_slice())
                     .map(|consumed_input| {
                         Outcome::from_object_entry(
@@ -300,9 +312,8 @@ where
             ));
         }
 
-        // First pass will decompress all delta data and keep it in our output buffer
-        // [<possibly resolved base object>]<delta-1..delta-n>...
-        // so that we can find the biggest result size.
+        // Decompress the instructions first to learn the largest object size.
+        // Prefer a single reusable allocation when the layout fits the limit.
         let total_delta_data_size: usize = total_delta_data_size.try_into().map_err(|_| Error::OutOfMemory)?;
 
         let chain_len = chain.len();
@@ -310,7 +321,9 @@ where
             Some(size) => size,
             None => self.decoded_object_size(cursor.decompressed_size)?,
         };
-        let (first_buffer_end, second_buffer_end) = {
+        let mut separate_instructions = Vec::new();
+        let mut separate_target = Vec::new();
+        let (mut source_buf, mut target_buf, instructions) = {
             let delta_start = base_buffer_size.unwrap_or(0);
 
             let delta_range = Range {
@@ -319,12 +332,17 @@ where
                     .checked_add(total_delta_data_size)
                     .ok_or(Error::OutOfMemory)?,
             };
-            out.try_reserve(delta_range.end.saturating_sub(out.len()))?;
-            out.resize(delta_range.end, 0);
-
-            let mut instructions = &mut out[delta_range.clone()];
+            let split_instructions = self.alloc_limit_bytes.is_some_and(|limit| delta_range.end > limit);
+            let mut instructions = if split_instructions {
+                // A resolver or cache may have already filled the entire output buffer.
+                self.resize_decode_buffer(&mut separate_instructions, total_delta_data_size)?;
+                separate_instructions.as_mut_slice()
+            } else {
+                self.resize_decode_buffer(out, delta_range.end)?;
+                &mut out[delta_range.clone()]
+            };
             let mut relative_delta_start = 0;
-            let mut biggest_result_size = 0;
+            let mut buffer_size = actual_base_size;
             let mut expected_base_size = actual_base_size;
             for (delta_idx, delta) in chain.iter_mut().rev().enumerate() {
                 let (consumed_from_data_offset, consumed_out) = self.decompress_complete_entry_from_data_offset(
@@ -347,12 +365,11 @@ where
                     }
                     .into());
                 }
-                biggest_result_size = biggest_result_size.max(base_size);
 
                 let (result_size, offset) = delta::decode_header_size(&current_delta[offset..])?;
                 bytes_consumed_by_header += offset;
-                biggest_result_size = biggest_result_size.max(result_size);
                 delta.result_size = self.decoded_object_size(result_size)?;
+                buffer_size = buffer_size.max(delta.result_size);
                 expected_base_size = delta.result_size;
 
                 // the absolute location into the instructions buffer, so we keep track of the end point of the last
@@ -363,55 +380,43 @@ where
                 instructions = &mut instructions[delta.decompressed_size..];
             }
 
-            // Now we can produce a buffer like this
-            // [<biggest-result-buffer, possibly filled with resolved base object data>]<biggest-result-buffer><delta-1..delta-n>
-            // from [<possibly resolved base object>]<delta-1..delta-n>...
-            if base_buffer_size.is_none() {
-                biggest_result_size = biggest_result_size.max(cursor.decompressed_size);
-            }
-            let biggest_result_size = self.decoded_object_size(biggest_result_size)?;
-            let first_buffer_size = biggest_result_size;
-            let second_buffer_size = first_buffer_size;
-            let out_size = first_buffer_size
-                .checked_add(second_buffer_size)
-                .and_then(|size| size.checked_add(total_delta_data_size))
+            let buffers_end = buffer_size.checked_mul(2).ok_or(Error::OutOfMemory)?;
+            let combined_size = buffers_end
+                .checked_add(total_delta_data_size)
                 .ok_or(Error::OutOfMemory)?;
-            out.try_reserve(out_size.saturating_sub(out.len()))?;
-            out.resize(out_size, 0);
-
-            // Now 'rescue' the deltas, because in the next step we possibly overwrite that portion
-            // of memory with the base object (in the majority of cases)
-            let second_buffer_end = {
-                let end = first_buffer_size
-                    .checked_add(second_buffer_size)
-                    .ok_or(Error::OutOfMemory)?;
-                // Move the decompressed delta instructions behind the two work buffers so they remain intact
-                // while we repurpose the front of `out` for base-object materialization and delta application.
-                out.copy_within(delta_range, end);
-                end
-            };
-
-            // If we don't have a out-of-pack object already, fill the base-buffer by decompressing the full object
-            // at which the cursor is left after the iteration
-            if base_buffer_size.is_none() {
-                let base_entry = cursor;
-                debug_assert!(!base_entry.header.is_delta());
-                object_kind = base_entry.header.as_kind();
-                let base_size = self.decoded_object_size(base_entry.decompressed_size)?;
-                let out_base = &mut out[..base_size];
-                self.decompress_entry_from_data_offset(base_entry.data_offset, inflate, out_base)?;
+            if self.alloc_limit_bytes.is_some_and(|limit| combined_size > limit) {
+                // The limit applies to each allocation. Keep the base at the start of
+                // out and move the instructions out of the way before resizing it.
+                if !split_instructions {
+                    self.resize_decode_buffer(&mut separate_instructions, total_delta_data_size)?;
+                    separate_instructions.copy_from_slice(&out[delta_range]);
+                }
+                self.resize_decode_buffer(out, buffer_size)?;
+                self.resize_decode_buffer(&mut separate_target, buffer_size)?;
+                (
+                    out.as_mut_slice(),
+                    separate_target.as_mut_slice(),
+                    separate_instructions.as_mut_slice(),
+                )
+            } else {
+                // [base or source buffer][target buffer][instructions]
+                self.resize_decode_buffer(out, combined_size)?;
+                out.copy_within(delta_range, buffers_end);
+                let (buffers, instructions) = out.split_at_mut(buffers_end);
+                let (source, target) = buffers.split_at_mut(buffer_size);
+                (source, target, instructions)
             }
-
-            (first_buffer_size, second_buffer_end)
         };
+        if base_buffer_size.is_none() {
+            debug_assert!(!cursor.header.is_delta());
+            object_kind = cursor.header.as_kind();
+            self.decompress_entry_from_data_offset(cursor.data_offset, inflate, &mut source_buf[..actual_base_size])?;
+        }
 
         // From oldest to most recent, apply all deltas, swapping the buffer back and forth
         // TODO: once we have more tests, we could optimize this memory-intensive work to
         //       analyse the delta-chains to only copy data once - after all, with 'copy-from-base' deltas,
         //       all data originates from one base at some point.
-        // `out` is: [source-buffer][target-buffer][max-delta-instructions-buffer]
-        let (buffers, instructions) = out.split_at_mut(second_buffer_end);
-        let (mut source_buf, mut target_buf) = buffers.split_at_mut(first_buffer_end);
 
         let mut last_result_size = None;
         for (

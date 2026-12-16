@@ -60,7 +60,9 @@ where
     ///
     /// Use `None` to disable the limit, which is also the default.
     ///
-    /// This is currently enforced when decoding pack entries and resolving delta chains.
+    /// When decoding entries, a delta chain can use separate allocations for the source object,
+    /// target object and accumulated instructions if the combined workspace would exceed the limit.
+    /// Each of those allocations must fit. Their sum can exceed the limit.
     /// Callers that allocate from pack metadata directly should consult [`File::alloc_limit_bytes()`][crate::data::File::alloc_limit_bytes]
     /// and apply the same limit themselves.
     pub fn with_alloc_limit_bytes(mut self, alloc_limit_bytes: Option<usize>) -> Self {
