@@ -413,6 +413,29 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
     }
 
     #[test]
+    fn full_reads_require_a_canonical_size() -> crate::Result {
+        use gix_object::Write as _;
+        use std::io::Write as _;
+
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let db = loose::Store::at(dir.path(), loose::Options::default());
+        let mut buf = Vec::new();
+        for (body, size) in [("", "00"), ("hello", "05"), ("hello", "+5")] {
+            let id = db.write_buf(Kind::Blob, body.as_bytes())?;
+            let path = db.object_path(&id);
+            assert_eq!(db.try_find(&id, &mut buf)?.expect("just written").data, body.as_bytes());
+            std::fs::rename(&path, path.with_extension(size))?;
+            let mut encoded = gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::BEST_SPEED);
+            write!(encoded, "blob {size}\0{body}")?;
+            encoded.flush()?;
+            std::fs::write(&path, encoded.into_inner())?;
+            assert!(db.try_find(&id, &mut buf).is_err(), "noncanonical size {size}");
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn full_reads_require_one_complete_zlib_stream() -> crate::Result {
         use gix_object::Write;
 
