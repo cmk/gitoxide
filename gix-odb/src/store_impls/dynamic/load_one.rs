@@ -25,17 +25,39 @@ impl super::Store {
             id: types::PackId,
             object_hash: gix_hash::Kind,
             alloc_limit_bytes: Option<usize>,
+            index: Option<&gix_pack::index::File>,
         ) -> std::io::Result<Arc<gix_pack::data::File>> {
-            gix_pack::data::File::at(path, object_hash)
-                .map(|pack| pack.with_alloc_limit_bytes(alloc_limit_bytes))
-                .map(|mut pack| {
-                    pack.id = id.to_intrinsic_pack_id();
-                    Arc::new(pack)
-                })
+            let mut pack = gix_pack::data::File::at(path, object_hash)
                 .map_err(|err| match err {
                     gix_pack::data::header::decode::Error::Io { source, .. } => source,
                     other => std::io::Error::other(other),
-                })
+                })?
+                .with_alloc_limit_bytes(alloc_limit_bytes);
+            // A multi-pack index records offsets but omits each pack's
+            // trailer and object count. Map only the selected sibling index
+            // for this check, before the pack enters the cache.
+            let sibling;
+            let index = match index {
+                Some(index) => index,
+                None => {
+                    sibling =
+                        gix_pack::index::File::at(path.with_extension("idx"), object_hash).map_err(
+                            |err| match err {
+                                gix_pack::index::init::Error::Io { source, .. } => source,
+                                other => std::io::Error::other(other),
+                            },
+                        )?;
+                    &sibling
+                }
+            };
+            if pack.num_objects() != index.num_objects() || pack.checksum() != index.pack_checksum() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("pack '{}' does not match its index", path.display()),
+                ));
+            }
+            pack.id = id.to_intrinsic_pack_id();
+            Ok(Arc::new(pack))
         }
 
         let slot = &self.files[id.index];
@@ -59,8 +81,12 @@ impl super::Store {
                                 let files_mut = Arc::make_mut(&mut files);
                                 let pack = match files_mut {
                                     Some(types::IndexAndPacks::Index(bundle)) => {
+                                        let Some(index) = bundle.index.loaded() else {
+                                            // The slot changed while we waited for its write lock.
+                                            return Ok(None);
+                                        };
                                         bundle.data.load_with_recovery(|path| {
-                                            load_pack(path, id, self.object_hash, self.alloc_limit_bytes)
+                                            load_pack(path, id, self.object_hash, self.alloc_limit_bytes, Some(index))
                                         })?
                                     }
                                     Some(types::IndexAndPacks::MultiIndex(_)) => {
@@ -101,7 +127,7 @@ impl super::Store {
                                             .get_mut(pack_index as usize)
                                             .expect("BUG: must set this handle to be stable")
                                             .load_with_recovery(|path| {
-                                                load_pack(path, id, self.object_hash, self.alloc_limit_bytes)
+                                                load_pack(path, id, self.object_hash, self.alloc_limit_bytes, None)
                                             })?,
                                         None => None,
                                     };

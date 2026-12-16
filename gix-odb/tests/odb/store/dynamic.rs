@@ -73,6 +73,47 @@ fn db_with_all_object_sources() -> crate::Result<(gix_odb::Handle, gix_testtools
 }
 
 #[test]
+fn indexed_pack_must_match_its_index() -> crate::Result {
+    let dir = gix_testtools::tempfile::tempdir()?;
+    let pack_dir = dir.path().join("pack");
+    std::fs::create_dir(&pack_dir)?;
+    let name = "pack-c0438c19fb16422b6bbcce24387b3264416d485b";
+    let source = fixture_path(format!("objects/pack/{name}"));
+    std::fs::copy(source.with_extension("idx"), pack_dir.join(format!("{name}.idx")))?;
+    let path = pack_dir.join(format!("{name}.pack"));
+    let bytes = std::fs::read(source.with_extension("pack"))?;
+    let id = hex_to_id("dd25c539efbb0ab018caa4cda2d133285634e9b5");
+    for multi in [false, true] {
+        if multi {
+            gix_odb::pack::multi_index::write_from_index_paths(
+                vec![path.with_extension("idx")],
+                &mut std::fs::File::create(pack_dir.join("multi-pack-index"))?,
+                &mut gix_features::progress::Discard,
+                &std::sync::atomic::AtomicBool::default(),
+                gix_odb::pack::multi_index::write::Options {
+                    object_hash: gix_hash::Kind::Sha1,
+                },
+            )?;
+        }
+        std::fs::write(&path, &bytes)?;
+        gix_odb::at(dir.path())?.find(&id, &mut Vec::new())?;
+        for (offset, field) in [(bytes.len() - 1, "checksum"), (11, "object count")] {
+            let mut corrupt = bytes.clone();
+            corrupt[offset] ^= 1;
+            std::fs::write(&path, corrupt)?;
+            let db = gix_odb::at(dir.path())?;
+            for _ in 0..2 {
+                assert!(
+                    db.find(&id, &mut Vec::new()).is_err(),
+                    "pack with wrong {field}, multi-index: {multi}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn multi_index_access() -> crate::Result {
     let dir = crate::scripted_fixture_writable("make_repo_multi_index.sh")?;
     let expected = expected_pack_metrics(dir.path())?;
