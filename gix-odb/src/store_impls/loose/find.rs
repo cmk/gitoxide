@@ -25,6 +25,19 @@ pub enum Error {
     },
 }
 
+fn decode_header(header: &[u8]) -> Result<(gix_object::Kind, u64, usize), Error> {
+    let (kind, size, header_size) = gix_object::decode::loose_header(header)?;
+    // Object ID verification hashes a canonical header. A different
+    // spelling on disk would otherwise disappear during decoding.
+    if header[..header_size] != *gix_object::encode::loose_header(kind, size).as_slice() {
+        return Err(gix_object::decode::LooseHeaderDecodeError::InvalidHeader {
+            message: "Noncanonical loose object header",
+        }
+        .into());
+    }
+    Ok((kind, size, header_size))
+}
+
 /// Object lookup
 impl Store {
     const OPEN_OR_MAP_ACTION: &'static str = "open or map";
@@ -114,6 +127,7 @@ impl Store {
     }
 
     /// Return only the decompressed size of the object and its kind without fully reading it into memory as tuple of `(size, kind)`.
+    /// Requires a canonical header. This does not verify the complete object stream.
     /// Returns `None` if `id` does not exist in the database.
     pub fn try_header(&self, id: &gix_hash::oid) -> Result<Option<(u64, gix_object::Kind)>, Error> {
         let path = hash_path(id, self.path.clone());
@@ -135,7 +149,7 @@ impl Store {
                 path,
             });
         }
-        let (kind, size, _header_size) = gix_object::decode::loose_header(&header[..consumed_out])?;
+        let (kind, size, _header_size) = decode_header(&header[..consumed_out])?;
         Ok(Some((size, kind)))
     }
 
@@ -160,15 +174,7 @@ impl Store {
             });
         }
 
-        let (kind, size, header_size) = gix_object::decode::loose_header(&header[..consumed_out])?;
-        // Object ID verification hashes a canonical header. A different
-        // spelling on disk would otherwise disappear during decoding.
-        if header[..header_size] != *gix_object::encode::loose_header(kind, size).as_slice() {
-            return Err(gix_object::decode::LooseHeaderDecodeError::InvalidHeader {
-                message: "Noncanonical loose object header",
-            }
-            .into());
-        }
+        let (kind, size, header_size) = decode_header(&header[..consumed_out])?;
         self.ensure_in_alloc_limit(size)?;
         let size_usize = usize::try_from(size).map_err(|_| Error::OutOfMemory { size })?;
         let decompressed_body_prefix_len = consumed_out.checked_sub(header_size).ok_or(Error::SizeMismatch {

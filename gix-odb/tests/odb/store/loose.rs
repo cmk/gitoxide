@@ -413,7 +413,7 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
     }
 
     #[test]
-    fn full_reads_require_a_canonical_size() -> crate::Result {
+    fn header_and_full_reads_require_a_canonical_size() -> crate::Result {
         use gix_object::Write as _;
         use std::io::Write as _;
 
@@ -424,11 +424,13 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
             let id = db.write_buf(Kind::Blob, body.as_bytes())?;
             let path = db.object_path(&id);
             assert_eq!(db.try_find(&id, &mut buf)?.expect("just written").data, body.as_bytes());
+            assert_eq!(db.try_header(&id)?, Some((body.len() as u64, Kind::Blob)));
             std::fs::rename(&path, path.with_extension(size))?;
             let mut encoded = gix_zlib::stream::deflate::Write::new(Vec::new(), gix_zlib::Compression::BEST_SPEED);
             write!(encoded, "blob {size}\0{body}")?;
             encoded.flush()?;
             std::fs::write(&path, encoded.into_inner())?;
+            assert!(db.try_header(&id).is_err(), "noncanonical size {size}");
             assert!(db.try_find(&id, &mut buf).is_err(), "noncanonical size {size}");
             std::fs::remove_file(path)?;
         }
