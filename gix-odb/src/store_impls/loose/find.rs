@@ -100,7 +100,7 @@ impl Store {
 
     /// Return the object identified by the given [`ObjectId`][gix_hash::ObjectId] if present in this database,
     /// writing its raw data into the given `out` buffer. The file must contain
-    /// exactly one complete zlib stream.
+    /// exactly one complete zlib stream with a canonical object header.
     ///
     /// Returns `Err` if there was an error locating or reading the object. Returns `Ok<None>` if
     /// there was no such object.
@@ -161,6 +161,14 @@ impl Store {
         }
 
         let (kind, size, header_size) = gix_object::decode::loose_header(&header[..consumed_out])?;
+        // Object ID verification hashes a canonical header. A different
+        // spelling on disk would otherwise disappear during decoding.
+        if header[..header_size] != *gix_object::encode::loose_header(kind, size).as_slice() {
+            return Err(gix_object::decode::LooseHeaderDecodeError::InvalidHeader {
+                message: "Noncanonical loose object header",
+            }
+            .into());
+        }
         self.ensure_in_alloc_limit(size)?;
         let size_usize = usize::try_from(size).map_err(|_| Error::OutOfMemory { size })?;
         let decompressed_body_prefix_len = consumed_out.checked_sub(header_size).ok_or(Error::SizeMismatch {
