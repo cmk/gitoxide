@@ -24,7 +24,7 @@ pub enum Source {
     /// Use this when no worktree checkout is available, like in bare repositories or when accessing blobs from other parts
     /// of the history which aren't checked out.
     IdMapping,
-    /// Read from the worktree and if not present, read them from the id mappings *if* these don't have the skip-worktree bit set.
+    /// Prefer the worktree. For absent files, use index mappings for entries with the skip-worktree bit set.
     #[default]
     WorktreeThenIdMappingIfNotSkipped,
 }
@@ -230,6 +230,68 @@ impl Ignore {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bstr::ByteSlice;
+    use gix_index::entry::{Flags, Mode};
+    use gix_object::Write;
+
+    use crate::{Stack, stack::State};
+
+    #[test]
+    fn successive_indexed_ignores_respect_the_object_allocation_limit() -> gix_testtools::Result {
+        let dir = gix_testtools::tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir(root.join("nested"))?;
+        std::fs::create_dir(root.join("objects"))?;
+        let limit = 2048;
+        let objects = gix_odb::at_opts(
+            root.join("objects"),
+            [],
+            gix_odb::store::init::Options {
+                alloc_limit_bytes: Some(limit),
+                ..Default::default()
+            },
+        )?;
+        let mut index = gix_index::State::new(gix_hash::Kind::Sha1);
+        for (path, size, pattern) in [
+            (".gitignore", 1536, "root-only"),
+            ("nested/.gitignore", limit, "ignored"),
+        ] {
+            let mut rules = format!("{pattern}\n#").into_bytes();
+            rules.resize(size, b'x');
+            let id = objects.write_buf(gix_object::Kind::Blob, &rules)?;
+            index.dangerously_push_entry(
+                Default::default(),
+                id,
+                Flags::SKIP_WORKTREE,
+                Mode::FILE,
+                path.as_bytes().as_bstr(),
+            );
+        }
+        let state = State::IgnoreStack(super::Ignore::new(
+            Default::default(),
+            Default::default(),
+            None,
+            super::Source::WorktreeThenIdMappingIfNotSkipped,
+            Default::default(),
+        ));
+        let mut stack = Stack::from_state_and_ignore_case(root, false, state, &index, index.path_backing());
+        assert!(
+            stack
+                .at_entry(b"nested/ignored".as_bstr(), Some(Mode::FILE), &objects)?
+                .is_excluded()
+        );
+        assert_eq!(stack.statistics().ignore.patterns_buffers, 2);
+        assert!(
+            stack.buf.capacity() <= limit,
+            "allocated {} bytes with a {limit}-byte limit",
+            stack.buf.capacity()
+        );
         Ok(())
     }
 }

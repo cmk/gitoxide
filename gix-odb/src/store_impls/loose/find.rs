@@ -192,6 +192,16 @@ impl Store {
         }
 
         out.clear();
+        if self.alloc_limit_bytes.is_some() {
+            // Reusing a buffer can double its capacity past the limit. If the stream
+            // ended in the header buffer, only reserve the bytes actually present.
+            let needed = if status == gix_zlib::Status::StreamEnd {
+                decompressed_body_prefix_len
+            } else {
+                size_usize
+            };
+            out.try_reserve_exact(needed).map_err(|_| Error::OutOfMemory { size })?;
+        }
         if status == gix_zlib::Status::StreamEnd {
             out.extend_from_slice(&header[header_size..consumed_out]);
         } else {
