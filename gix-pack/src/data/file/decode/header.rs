@@ -45,6 +45,7 @@ where
     /// `resolve` is a function to lookup objects with the given [`ObjectId`][gix_hash::ObjectId], in case the full object id
     /// is used to refer to a base object, instead of an in-pack offset.
     ///
+    /// A cycle in the in-pack delta chain is reported as a corrupt entry.
     /// For delta entries, this only probes the initial delta header bytes to determine the result
     /// object size. It can reject streams that end or overflow within that probe, but it does not
     /// fully validate that the compressed stream produces exactly the decompressed size declared in
@@ -57,7 +58,7 @@ where
         resolve: &dyn Fn(&gix_hash::oid) -> Option<ResolvedBase>,
     ) -> Result<Outcome, Error> {
         use crate::data::entry::Header::*;
-        let mut num_deltas = 0;
+        let mut chain = super::DeltaChain::default();
         let mut first_delta_decompressed_size = None::<u64>;
         loop {
             match entry.header {
@@ -65,11 +66,11 @@ where
                     return Ok(Outcome {
                         kind: entry.header.as_kind().expect("always valid for non-refs"),
                         object_size: first_delta_decompressed_size.unwrap_or(entry.decompressed_size),
-                        num_deltas,
+                        num_deltas: chain.len,
                     });
                 }
                 OfsDelta { base_distance } => {
-                    num_deltas += 1;
+                    chain.visit(entry.data_offset, self.num_objects())?;
                     if first_delta_decompressed_size.is_none() {
                         first_delta_decompressed_size = Some(self.decode_delta_object_size(inflate, &entry)?);
                     }
@@ -80,7 +81,7 @@ where
                     )?)?;
                 }
                 RefDelta { base_id } => {
-                    num_deltas += 1;
+                    chain.visit(entry.data_offset, self.num_objects())?;
                     if first_delta_decompressed_size.is_none() {
                         first_delta_decompressed_size = Some(self.decode_delta_object_size(inflate, &entry)?);
                     }
@@ -93,7 +94,11 @@ where
                             return Ok(Outcome {
                                 kind,
                                 object_size: first_delta_decompressed_size.unwrap_or(entry.decompressed_size),
-                                num_deltas: origin_num_deltas.unwrap_or_default() + num_deltas,
+                                num_deltas: chain.len.checked_add(origin_num_deltas.unwrap_or_default()).ok_or(
+                                    crate::data::entry::decode::Error::Corrupt {
+                                        message: "delta chain length exceeds u32",
+                                    },
+                                )?,
                             });
                         }
                         None => return Err(Error::DeltaBaseUnresolved(base_id)),

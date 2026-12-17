@@ -6,6 +6,48 @@ use std::{
 
 use gix_pack::{cache, data};
 
+/// Model an index which resolves the base back to the same delta. Stop the
+/// resolver after a few calls so a regression fails without hanging the test.
+#[test]
+fn cyclic_in_pack_base_is_corrupt() -> crate::Result {
+    use std::cell::Cell;
+
+    use data::decode::{Error, entry, header};
+
+    let pack = data::File::from_data(
+        ref_delta_pack(&[1, 1, 0x90, 1])?,
+        PathBuf::from("cyclic.pack"),
+        gix_hash::Kind::Sha1,
+    )?;
+    let delta = pack.entry(12)?;
+    let calls = Cell::new(0);
+    let resolve = || {
+        calls.set(calls.get() + 1);
+        (calls.get() <= 8).then(|| delta.clone())
+    };
+    let header = pack.decode_header(delta.clone(), &mut Default::default(), &|_| {
+        resolve().map(header::ResolvedBase::InPack)
+    });
+    calls.set(0);
+    let object = pack.decode_entry(
+        delta.clone(),
+        &mut Vec::new(),
+        &mut Default::default(),
+        &|_, _| resolve().map(entry::ResolvedBase::InPack),
+        &mut cache::Never,
+    );
+    for result in [header.map(|_| ()), object.map(|_| ())] {
+        assert!(
+            matches!(
+                result,
+                Err(Error::EntryType(data::entry::decode::Error::Corrupt { .. }))
+            ),
+            "the decoder must detect a cycle before the resolver gives up, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Reproducer for GHSA-x494-mj8g-cj27: malformed delta copy instructions currently reach
 /// `gix_pack::data::File::decode_entry()` and panic while slicing the base object instead of
 /// returning an error for attacker-controlled pack data.
