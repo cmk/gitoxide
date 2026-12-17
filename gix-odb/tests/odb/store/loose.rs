@@ -469,6 +469,36 @@ cjHJZXWmV4CcRfmLsXzU8s2cR9A0DBvOxhPD1TlKC2JhBFXigjuL9U4Rbq9tdegB
     }
 
     #[test]
+    fn loose_reads_bound_growth_of_a_reused_buffer() -> crate::Result {
+        use gix_object::Write;
+
+        let dir = gix_testtools::tempfile::tempdir()?;
+        // Cover both a complete object in the first inflate and a second
+        // inflate into the caller's buffer, including the exact limit.
+        for (first, limit) in [(33, 34), (330, 340)] {
+            let db = loose::Store::at(
+                dir.path(),
+                loose::Options {
+                    alloc_limit_bytes: Some(limit),
+                    ..Default::default()
+                },
+            );
+            let mut buf = Vec::new();
+            for size in [first, limit] {
+                let data = vec![b'x'; size];
+                let id = db.write_buf(Kind::Blob, &data)?;
+                assert_eq!(db.try_find(&id, &mut buf)?.expect("just written").data, data);
+                assert!(
+                    buf.capacity() <= limit,
+                    "allocated {} bytes with a {limit}-byte limit",
+                    buf.capacity()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn blob_big_respects_alloc_limit_bytes() -> crate::Result {
         let id = hex_to_id("a706d7cd20fc8ce71489f34b50cf01011c104193");
         let db = limited_ldb(1);
