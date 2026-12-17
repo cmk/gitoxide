@@ -198,6 +198,8 @@ where
     /// `resolve` is a function to lookup objects with the given [`ObjectId`][gix_hash::ObjectId], in case the full object id is used to refer to
     /// a base object, instead of an in-pack offset.
     ///
+    /// A cycle in the in-pack delta chain is reported as a corrupt entry.
+    ///
     /// `delta_cache` is a mechanism to avoid looking up base objects multiple times when decompressing multiple objects in a row.
     /// Use a [Noop-Cache][cache::Never] to disable caching all together at the cost of repeating work.
     pub fn decode_entry(
@@ -247,7 +249,9 @@ where
 
         // Find the first full base, either an undeltified object in the pack or a reference to another object.
         let mut total_delta_data_size: u64 = 0;
+        let mut walk = super::DeltaChain::default();
         while cursor.header.is_delta() {
+            walk.visit(cursor.data_offset, self.num_objects())?;
             if let Some((kind, packed_size)) = cache.get(self.id, cursor.data_offset, out) {
                 base_buffer_size = Some(out.len());
                 object_kind = Some(kind);
